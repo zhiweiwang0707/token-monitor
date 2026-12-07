@@ -149,15 +149,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    /// 一家的标题行：名字加粗，说明（数据旧、出错）用小号灰字跟在同一行后面。
+    private func headerItem(_ name: String, note: String?) -> NSMenuItem {
+        let item = infoItem(name, bold: true)
+        guard let note else { return item }
+        let s = NSMutableAttributedString(attributedString: item.attributedTitle!)
+        s.append(NSAttributedString(string: "  " + note, attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]))
+        item.attributedTitle = s
+        return item
+    }
+
     func renderMenu() {
         menu.removeAllItems()
         let now = Date()
         let windowTabs: [CGFloat] = [96, 170]
         for (name, s) in [("Claude", store.claude), ("Codex", store.codex), ("Gemini", store.gemini)] {
-            menu.addItem(infoItem(name, bold: true))
-            if let note = Format.note(name: name, state: s, now: now) {
-                menu.addItem(infoItem(note, secondary: true, indent: 1))
-            }
+            menu.addItem(headerItem(name, note: Format.note(name: name, state: s, now: now)))
             if let q = s.quota {
                 for w in [q.fiveHour, q.weekly].compactMap({ $0 }) + q.extras {
                     menu.addItem(infoItem(Format.windowLine(w, now: now), tabs: windowTabs, indent: 1))
