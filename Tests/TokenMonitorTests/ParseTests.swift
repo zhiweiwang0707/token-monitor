@@ -102,6 +102,27 @@ let now = Date(timeIntervalSince1970: 1_796_630_000) // 2026-12-07 15:53 +08:00
         #expect(abs(q.fiveHour!.remaining - 0.4) < 0.0001)
     }
 
+    /// 旧会话被续上：文件修改时间最新，里面的额度记录却是几天前的，不能拿它当最新数据。
+    @Test func resumedOldSessionDoesNotHideNewerRecord() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aqb-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func dayDir(_ d: Date) throws -> URL {
+            let c = Calendar.current.dateComponents([.year, .month, .day], from: d)
+            let u = dir.appendingPathComponent(String(format: "%04d/%02d/%02d", c.year!, c.month!, c.day!))
+            try FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+        let resumed = try dayDir(now.addingTimeInterval(-4 * 86_400)).appendingPathComponent("rollout-old.jsonl")
+        let fresh = try dayDir(now).appendingPathComponent("rollout-new.jsonl")
+        try (line("2026-12-02T18:28:08.000Z", used5h: 56, reset5h: 1_796_251_963) + "\n{\"type\":\"other\"}").write(to: resumed, atomically: true, encoding: .utf8)
+        try line("2026-12-07T07:40:00.000Z", used5h: 100, reset5h: 1_796_643_852).write(to: fresh, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: resumed.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-600)], ofItemAtPath: fresh.path)
+        let q = try Codex.read(now: now, sessionsDir: dir)
+        #expect(q.fiveHour!.remaining == 0)
+        #expect(q.fiveHour!.wasReset == false)
+    }
+
     @Test func noSessionsThrows() {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aqb-empty-\(UUID())")
         #expect(throws: QuotaError.self) { try Codex.read(now: now, sessionsDir: dir) }

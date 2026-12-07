@@ -49,9 +49,18 @@ enum Codex {
             }
         }
         files.sort { $0.1 > $1.1 }
-        for (u, _) in files {
-            if let text = readTail(u, maxBytes: 512 * 1024), let q = parseLatest(text, now: now) { return q }
+        // 修改时间新不等于额度记录新：旧会话被续上、追加了别的内容，文件很新，
+        // 里面最后一条额度却是几天前的。所以取记录时间最新的那条；
+        // 一个文件里的记录不会晚于它的修改时间，剩下的文件都比已找到的旧就停。
+        var best: ProviderQuota?
+        for (u, mtime) in files {
+            if let b = best, mtime <= b.asOf { break }
+            if let text = readTail(u, maxBytes: 512 * 1024), let q = parseLatest(text, now: now),
+               best.map({ q.asOf > $0.asOf }) ?? true {
+                best = q
+            }
         }
+        if let best { return best }
         throw QuotaError.message("最近 8 天没有 Codex 运行记录")
     }
 }

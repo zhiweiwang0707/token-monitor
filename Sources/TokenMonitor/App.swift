@@ -68,7 +68,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 新图标 macOS 默认排在最左边，菜单栏一挤（尤其刘海屏）就被挤出去看不见。
+        // 给图标起固定名字，第一次启动时放到靠右的位置（值是离屏幕右边的点数）；
+        // 之后用户按住 ⌘ 拖到哪，系统就按这个名字记住哪。做法同 Ice、jcode。
+        let autosave = "TokenMonitor"
+        let positionKey = "NSStatusItem Preferred Position \(autosave)"
+        if UserDefaults.standard.object(forKey: positionKey) == nil {
+            UserDefaults.standard.set(200, forKey: positionKey)
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = autosave
         if let button = statusItem.button {
             let img = NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: "AI 额度")
             img?.isTemplate = true
