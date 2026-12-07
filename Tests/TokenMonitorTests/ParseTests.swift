@@ -1,0 +1,246 @@
+import Foundation
+import Testing
+@testable import TokenMonitor
+
+// 所有数据都是假的，不读真实钥匙串、不联网。
+
+let now = Date(timeIntervalSince1970: 1_796_630_000) // 2026-12-07 15:53 +08:00
+
+@Suite struct ClaudeTests {
+    let sample = """
+    {"five_hour":{"utilization":73.0,"resets_at":"2026-12-07T08:30:00.833541+00:00"},
+     "seven_day":{"utilization":22.0,"resets_at":"2026-12-13T01:00:00.833564+00:00"},
+     "limits":[
+      {"kind":"session","percent":73,"percent_precise":72.3,"resets_at":"2026-12-07T08:30:00.833541+00:00","scope":null},
+      {"kind":"weekly_all","percent":22,"percent_precise":21.9,"resets_at":"2026-12-13T01:00:00.833564+00:00","scope":null},
+      {"kind":"weekly_scoped","percent":17,"percent_precise":16.4,"resets_at":"2026-12-13T00:59:59.833716+00:00",
+       "scope":{"model":{"id":null,"display_name":"Fable"},"surface":null}}]}
+    """
+
+    @Test func parsesLimitsIncludingFable() throws {
+        let q = try Claude.parse(Data(sample.utf8), now: now)
+        #expect(abs(q.fiveHour!.remaining - 0.277) < 0.0001)
+        #expect(abs(q.weekly!.remaining - 0.781) < 0.0001)
+        #expect(q.extras.count == 1)
+        #expect(q.extras[0].label == "Fable 1 周")
+        #expect(abs(q.extras[0].remaining - 0.836) < 0.0001)
+        #expect(q.fiveHour!.resetsAt != nil) // 微秒时间也能解析
+    }
+
+    @Test func fallsBackToLegacyFields() throws {
+        let legacy = #"{"five_hour":{"utilization":40,"resets_at":"2026-12-07T08:30:00Z"},"seven_day":{"utilization":10,"resets_at":null}}"#
+        let q = try Claude.parse(Data(legacy.utf8), now: now)
+        #expect(abs(q.fiveHour!.remaining - 0.6) < 0.0001)
+        #expect(q.weekly!.resetsAt == nil)
+        #expect(q.extras.isEmpty) // 没有 Fable 字段就不显示
+    }
+
+    @Test func noQuotaFieldsThrows() {
+        #expect(throws: QuotaError.self) { try Claude.parse(Data(#"{"limits":[]}"#.utf8), now: now) }
+    }
+
+    @Test func credentialParsing() throws {
+        let c = try Claude.parseCredential(Data(#"{"claudeAiOauth":{"accessToken":"t","expiresAt":1796630000000}}"#.utf8))
+        #expect(c.expiresAt == Date(timeIntervalSince1970: 1_796_630_000))
+        #expect(throws: QuotaError.self) { try Claude.parseCredential(Data(#"{"other":{}}"#.utf8)) }
+    }
+
+    @Test func sessionNeverCachesToDisk() {
+        // 默认会话会把带 Authorization 头的请求写进 ~/Library/Caches/<bundle id>/Cache.db（12-07 实测踩过）
+        let c = Claude.session.configuration
+        #expect((c.urlCache?.diskCapacity ?? 0) == 0)
+    }
+
+    @Test func expiredCredentialStopsBeforeNetwork() async {
+        let expired = Claude.Credential(accessToken: "t", expiresAt: now.addingTimeInterval(-60))
+        do {
+            _ = try await Claude.fetch(now: now, credential: { expired })
+            Issue.record("应该报凭证过期")
+        } catch {
+            #expect(describe(error).contains("凭证过期"))
+        }
+    }
+}
+
+@Suite struct CodexTests {
+    func line(_ ts: String, id: String = "codex", used5h: Double, reset5h: Double, usedW: Double = 30, resetW: Double = 1_797_117_911) -> String {
+        #"{"timestamp":"\#(ts)","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"\#(id)","primary":{"used_percent":\#(used5h),"window_minutes":300,"resets_at":\#(reset5h)},"secondary":{"used_percent":\#(usedW),"window_minutes":10080,"resets_at":\#(resetW)}}}}"#
+    }
+
+    @Test func takesLastCodexLineAndSkipsOtherLimits() {
+        let text = [
+            line("2026-12-07T07:00:00.000Z", used5h: 10, reset5h: 1_796_643_852),
+            line("2026-12-07T07:30:00.000Z", used5h: 47, reset5h: 1_796_643_852),
+            line("2026-12-07T07:31:00.000Z", id: "codex_spark", used5h: 99, reset5h: 1_796_643_852),
+        ].joined(separator: "\n")
+        let q = Codex.parseLatest(text[...], now: now)!
+        #expect(abs(q.fiveHour!.remaining - 0.53) < 0.0001)
+        #expect(abs(q.weekly!.remaining - 0.70) < 0.0001)
+        #expect(q.asOf == parseISODate("2026-12-07T07:30:00.000Z"))
+    }
+
+    @Test func windowAlreadyResetShowsFull() {
+        let text = line("2026-12-07T01:00:00.000Z", used5h: 90, reset5h: 1_796_600_000)
+        let q = Codex.parseLatest(text[...], now: now)!
+        #expect(q.fiveHour!.remaining == 1)
+        #expect(q.fiveHour!.resetsAt == nil)
+        #expect(Format.windowLine(q.fiveHour!, now: now) == "5 小时\t剩 100%\t已重置")
+    }
+
+    @Test func readsNewestSessionFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aqb-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: now)
+        let day = dir.appendingPathComponent(String(format: "%04d/%02d/%02d", c.year!, c.month!, c.day!))
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        let old = day.appendingPathComponent("rollout-a.jsonl"), new = day.appendingPathComponent("rollout-b.jsonl")
+        try line("2026-12-07T06:00:00.000Z", used5h: 5, reset5h: 1_796_643_852).write(to: old, atomically: true, encoding: .utf8)
+        try (line("2026-12-07T07:40:00.000Z", used5h: 60, reset5h: 1_796_643_852) + "\n{\"type\":\"other\"}").write(to: new, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: old.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: new.path)
+        let q = try Codex.read(now: now, sessionsDir: dir)
+        #expect(abs(q.fiveHour!.remaining - 0.4) < 0.0001)
+    }
+
+    @Test func noSessionsThrows() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aqb-empty-\(UUID())")
+        #expect(throws: QuotaError.self) { try Codex.read(now: now, sessionsDir: dir) }
+    }
+}
+
+@Suite struct GeminiTests {
+    let sample = """
+    {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+     {"name":"Gemini Models","buckets":[
+      {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8081,"reset_time":"2026-12-12T22:28:46Z"},
+      {"id":"gemini-5h","window":"5h","remaining_fraction":0.6431,"reset_time":"2026-12-07T10:52:27Z"}]},
+     {"name":"Claude and GPT models","buckets":[
+      {"id":"3p-5h","window":"5h","remaining_fraction":0.1,"reset_time":"2026-12-07T10:00:00Z"}]}]}}}
+    """
+
+    @Test func takesGeminiGroup() throws {
+        let q = try Gemini.parse(Data(sample.utf8), now: now)
+        #expect(abs(q.fiveHour!.remaining - 0.6431) < 0.0001)
+        #expect(abs(q.weekly!.remaining - 0.8081) < 0.0001)
+    }
+
+    @Test func unusedWindowHasNoResetTime() throws {
+        let unused = #"{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#
+        let q = try Gemini.parse(Data(unused.utf8), now: now)
+        #expect(q.fiveHour!.resetsAt == nil)
+        #expect(Format.reset(q.fiveHour!.resetsAt, now: now) == "未使用")
+    }
+
+    @Test func badOutputThrows() {
+        #expect(throws: QuotaError.self) { try Gemini.parse(Data("not json".utf8), now: now) }
+    }
+
+    @Test func missingGeminiGroupThrows() {
+        let other = #"{"command":{"data":{"groups":[{"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":0.1}]}]}}}"#
+        #expect(throws: QuotaError.self) { try Gemini.parse(Data(other.utf8), now: now) }
+    }
+
+    @Test func processIgnoringTermIsKilled() {
+        let t0 = Date()
+        #expect(throws: QuotaError.self) { try runProcess("/bin/sh", ["-c", "trap '' TERM; sleep 30"], timeout: 0.3) }
+        #expect(Date().timeIntervalSince(t0) < 5)
+    }
+
+    @Test func grandchildHoldingPipeDoesNotBlock() throws {
+        let t0 = Date()
+        let r = try runProcess("/bin/sh", ["-c", "echo ok; (sleep 30 &) ; exit 0"], timeout: 10)
+        #expect(String(decoding: r.stdout, as: UTF8.self) == "ok\n")
+        #expect(Date().timeIntervalSince(t0) < 3)
+    }
+
+    @Test func processTimeoutIsReported() {
+        #expect(throws: QuotaError.self) { try runProcess("/bin/sleep", ["5"], timeout: 0.3) }
+    }
+}
+
+@Suite struct RunningTests {
+    func tempDir(_ files: [String: String]) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aqb-run-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for (n, c) in files { try c.write(to: dir.appendingPathComponent(n), atomically: true, encoding: .utf8) }
+        return dir
+    }
+
+    // pid 100 活着、启动时间早于登记；pid 200 已死；pid 300 活着但启动晚于登记（pid 被复用）
+    func fakeStart(_ pid: Int32) -> Date? {
+        switch pid {
+        case 100: return now.addingTimeInterval(-7200)
+        case 300: return now.addingTimeInterval(-60)
+        default: return nil
+        }
+    }
+
+    @Test func claudeWindowsOnlyBusyAndAlive() throws {
+        let started = (now.timeIntervalSince1970 - 3600) * 1000
+        let dir = try tempDir([
+            "100.json": #"{"pid":100,"startedAt":\#(started),"status":"busy","name":"示例窗口","statusUpdatedAt":\#((now.timeIntervalSince1970 - 720) * 1000)}"#,
+            "101.json": #"{"pid":100,"startedAt":\#(started),"status":"idle","name":"空闲窗口"}"#,
+            "200.json": #"{"pid":200,"startedAt":\#(started),"status":"busy","name":"已关"}"#,
+            "300.json": #"{"pid":300,"startedAt":\#(started),"status":"busy","name":"pid 被复用"}"#,
+            "x.key": "ignored",
+        ])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let items = Running.claudeWindows(dir: dir, start: fakeStart)
+        #expect(items.map(\.title) == ["示例窗口"])
+        #expect(Format.duration(since: items[0].since, now: now) == "12 分钟")
+    }
+
+    @Test func collabTasksSkipStaleEntries() throws {
+        let started = now.timeIntervalSince1970 - 120
+        let dir = try tempDir([
+            "codex-1.json": #"{"tool":"codex","pid":100,"started_at":\#(started),"title":"代码审查任务","project":"demo"}"#,
+            "gemini-2.json": #"{"tool":"gemini","pid":200,"started_at":\#(started),"title":"已结束"}"#,
+            "codex-3.json": #"{"tool":"codex","pid":300,"started_at":\#(now.timeIntervalSince1970 - 4 * 86400),"title":"12-03 残留"}"#,
+            "bad.json": "{",
+        ])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let items = Running.collabTasks(dir: dir, start: fakeStart)
+        #expect(items.count == 1)
+        #expect(Format.runningLine(items[0], now: now) == "Codex\t代码审查任务 · demo · 2 分钟")
+    }
+
+    @Test func missingDirsGiveEmpty() {
+        let dir = URL(fileURLWithPath: "/nonexistent-\(UUID())")
+        #expect(Running.claudeWindows(dir: dir).isEmpty)
+        #expect(Running.collabTasks(dir: dir).isEmpty)
+    }
+
+    @Test func realProcessStartWorks() {
+        #expect(Running.processStart(getpid()) != nil)
+        #expect(Running.processStart(-1) == nil)
+    }
+}
+
+@Suite struct FormatTests {
+    @Test func titleAndLevels() {
+        var c = ProviderState(), x = ProviderState(), g = ProviderState()
+        c.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.15, resetsAt: nil), asOf: now)
+        x.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.399, resetsAt: nil), asOf: now)
+        let t = Format.title(claude: c, codex: x, gemini: g)
+        #expect(t.map(\.text).joined() == "C 15% · X 39% · G —")
+        #expect(t.map(\.level) == [.low, .normal, .normal])
+    }
+
+    @Test func errorKeepsOldValueWithAge() {
+        var s = ProviderState()
+        s.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.5, resetsAt: nil), asOf: now.addingTimeInterval(-600))
+        s.error = "接口返回 HTTP 500"
+        #expect(Format.note(name: "Claude", state: s, now: now) == "接口返回 HTTP 500（显示的是 10 分钟前的数据）")
+        s.error = nil
+        #expect(Format.note(name: "Claude", state: s, now: now) == nil)
+        #expect(Format.note(name: "Codex", state: s, now: now) == "数据来自 10 分钟前的 Codex 运行")
+    }
+
+    @Test func longTitlesAreCut() {
+        let r = RunningItem(who: "Gemini", title: String(repeating: "长", count: 50), project: nil, since: now)
+        #expect(Format.runningLine(r, now: now).contains("…"))
+        var s = ProviderState()
+        s.quota = ProviderQuota(asOf: now)
+        #expect(Format.note(name: "Codex", state: s, now: now) == "数据来自刚刚的 Codex 运行")
+    }
+}
