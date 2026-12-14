@@ -174,6 +174,20 @@ let now = Date(timeIntervalSince1970: 1_796_630_000) // 2026-12-07 15:53 +08:00
         #expect(Date().timeIntervalSince(t0) < 3)
     }
 
+    /// 进程刚退出时，最后一段输出可能正被后台回调读着；不能丢（12-14 Claude 偶发「钥匙串里没有凭证」）。
+    @Test func shortOutputIsNeverLost() throws {
+        let f = FileManager.default.temporaryDirectory.appendingPathComponent("aqb-out-\(UUID()).txt")
+        defer { try? FileManager.default.removeItem(at: f) }
+        let text = String(repeating: "{\"claudeAiOauth\":\"x\"}", count: 150)   // 约 3KB，和钥匙串里的凭证差不多大
+        try text.write(to: f, atomically: true, encoding: .utf8)
+        var lost = 0
+        for _ in 0..<1000 {
+            let r = try runProcess("/bin/cat", [f.path], timeout: 10)
+            if r.stdout.count != text.utf8.count { lost += 1 }
+        }
+        #expect(lost == 0)
+    }
+
     @Test func processTimeoutIsReported() {
         #expect(throws: QuotaError.self) { try runProcess("/bin/sleep", ["5"], timeout: 0.3) }
     }

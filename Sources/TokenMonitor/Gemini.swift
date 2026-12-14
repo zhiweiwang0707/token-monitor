@@ -57,12 +57,22 @@ func runProcess(_ path: String, _ args: [String], timeout: TimeInterval) throws 
     p.standardError = FileHandle.nullDevice
     p.standardInput = FileHandle.nullDevice
 
+    // 回调在后台线程跑：「从管道取」和「放进 buffer」必须在同一把锁里，
+    // 否则进程刚退出时，最后一段已被回调取走、还没放进 buffer，收尾就拿到缺一截的输出
+    // （12-14 满负载 3000 次丢 5 次，表现为 Claude 偶发「钥匙串里没有凭证」）。
+    // 用 read 而不用 availableData：收尾把管道设成非阻塞后，availableData 遇到空管道会抛异常。
     let lock = NSLock()
     var buffer = Data()
     let reader = out.fileHandleForReading
-    reader.readabilityHandler = { h in
-        let d = h.availableData
-        lock.lock(); buffer.append(d); lock.unlock()
+    let fd = reader.fileDescriptor
+    var chunk = [UInt8](repeating: 0, count: 65_536)
+    func drainOnce() -> Int {   // 调用方持锁
+        let n = read(fd, &chunk, chunk.count)
+        if n > 0 { buffer.append(contentsOf: chunk[0..<n]) }
+        return n
+    }
+    reader.readabilityHandler = { _ in
+        lock.lock(); _ = drainOnce(); lock.unlock()
     }
     let exited = DispatchSemaphore(value: 0)
     p.terminationHandler = { _ in exited.signal() }
@@ -81,15 +91,12 @@ func runProcess(_ path: String, _ args: [String], timeout: TimeInterval) throws 
         }
     }
     reader.readabilityHandler = nil
-    // 进程退出前写进管道、还没被回调取走的部分：非阻塞读干净
-    let fd = reader.fileDescriptor
+    // 拿到锁时，正在跑的回调已经把它取到的放进 buffer；还留在管道里的，非阻塞读干净。
+    // 之后才轮到的回调看到的是非阻塞的空管道，read 立刻返回，不会卡住。
+    lock.lock()
     _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
-    var chunk = [UInt8](repeating: 0, count: 65_536)
-    while true {
-        let n = read(fd, &chunk, chunk.count)
-        if n <= 0 { break }
-        lock.lock(); buffer.append(contentsOf: chunk[0..<n]); lock.unlock()
-    }
+    while drainOnce() > 0 {}
+    lock.unlock()
     if timedOut {
         throw QuotaError.message("\((path as NSString).lastPathComponent) 超时（\(Int(timeout)) 秒）")
     }
