@@ -81,7 +81,26 @@ enum Format {
         var t = r.title
         if t.count > 24 { t = String(t.prefix(23)) + "…" }
         let proj = r.project.map { " · \($0)" } ?? ""
-        return "\(r.who)\t\(t)\(proj) · \(duration(since: r.since, now: now))"
+        let model = r.model.map { " · \(modelName($0))" } ?? ""
+        return "\(r.who)\t\(t)\(proj)\(model) · \(duration(since: r.since, now: now))"
+    }
+
+    /// 模型名写短，三家统一成「名字 版本」：claude-opus-5-5 → Opus 5.5，gpt-6.2-sol → Sol 6.2，
+    /// gemini-4-neon-high → Neon 4。依据官方显示名（Anthropic「Claude Opus 5.5」、
+    /// ~/.codex/models_cache.json「GPT-6.2-Sol」、agy models「Gemini 4 Neon (High)」），
+    /// 去掉厂商名（左边一列已写是谁）和档位后缀（high、low…），其余照官方的名字和版本号。
+    static func modelName(_ id: String) -> String {
+        var s = id.lowercased()
+        if let b = s.firstIndex(of: "[") { s = String(s[..<b]) }   // 去掉 [1m] 这类后缀
+        var parts = s.split(separator: "-").map(String.init)
+        if let first = parts.first, ["claude", "gpt", "gemini"].contains(first), parts.count > 1 { parts.removeFirst() }
+        if let last = parts.last, last.count == 8, last.allSatisfy(\.isNumber) { parts.removeLast() }   // 日期
+        if let last = parts.last, ["minimal", "low", "medium", "high", "xhigh", "max"].contains(last), parts.count > 1 { parts.removeLast() }
+        let isVersion = { (t: String) in t.first?.isNumber == true && t.allSatisfy { $0.isNumber || $0 == "." } }
+        let names = parts.filter { !isVersion($0) }.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        let version = parts.filter(isVersion).joined(separator: ".")
+        let out = (names + (version.isEmpty ? [] : [version])).joined(separator: " ")
+        return out.isEmpty ? id : out
     }
 
     /// 纯文字版菜单（--dump 用）。

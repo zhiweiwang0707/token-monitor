@@ -225,6 +225,54 @@ let now = Date(timeIntervalSince1970: 1_796_630_000) // 2026-12-07 15:53 +08:00
         #expect(Format.runningLine(items[0], now: now) == "Codex\t代码审查任务 · demo · 2 分钟")
     }
 
+    @Test func collabTaskShowsModel() throws {
+        let dir = try tempDir([
+            "codex-1.json": #"{"tool":"codex","pid":100,"started_at":\#(now.timeIntervalSince1970 - 120),"title":"审查","project":"demo","model":"gpt-6.2-sol"}"#,
+        ])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let items = Running.collabTasks(dir: dir, start: fakeStart)
+        #expect(Format.runningLine(items[0], now: now) == "Codex\t审查 · demo · Sol 6.2 · 2 分钟")
+    }
+
+    /// 从对话记录末尾读最近一条回复的模型：跳过 <synthetic>，以最后一条真实回复为准。
+    @Test func claudeWindowShowsModelFromTranscript() throws {
+        let started = (now.timeIntervalSince1970 - 3600) * 1000
+        let sessions = try tempDir([
+            "100.json": #"{"pid":100,"startedAt":\#(started),"status":"busy","name":"主开发","sessionId":"s1","cwd":"/Users/x/my proj"}"#,
+        ])
+        let projects = try tempDir([:])
+        defer { try? FileManager.default.removeItem(at: sessions); try? FileManager.default.removeItem(at: projects) }
+        let pdir = projects.appendingPathComponent("-Users-x-my-proj")
+        try FileManager.default.createDirectory(at: pdir, withIntermediateDirectories: true)
+        let lines = [
+            #"{"type":"assistant","message":{"model":"claude-fable-5-2","content":[]}}"#,
+            #"{"type":"user","message":{"content":"/model opus"}}"#,
+            #"{"type":"assistant","message":{"model":"claude-opus-5-5","content":[]}}"#,
+            #"{"type":"assistant","message":{"model":"<synthetic>","content":[]}}"#,
+            #"{"type":"user","message":{"content":"继续"}}"#,
+        ]
+        try lines.joined(separator: "\n").write(to: pdir.appendingPathComponent("s1.jsonl"), atomically: true, encoding: .utf8)
+        let items = Running.claudeWindows(dir: sessions, projectsDir: projects, start: fakeStart)
+        #expect(items.map(\.model) == ["claude-opus-5-5"])
+        #expect(Format.runningLine(items[0], now: now).hasPrefix("Claude\t主开发 · Opus 5.5 · "))
+        // 没有对话记录时不显示模型，也不影响别的
+        #expect(Running.claudeWindows(dir: sessions, projectsDir: URL(fileURLWithPath: "/nonexistent-\(UUID())"), start: fakeStart).map(\.model) == [nil])
+    }
+
+    @Test func modelNamesAreShort() {
+        #expect(Format.modelName("claude-opus-5-5") == "Opus 5.5")
+        #expect(Format.modelName("claude-fable-5-2") == "Fable 5.2")
+        #expect(Format.modelName("claude-sonnet-4-5-20250929") == "Sonnet 4.5")
+        #expect(Format.modelName("claude-opus-5-5[1m]") == "Opus 5.5")
+        #expect(Format.modelName("gpt-6.2-sol") == "Sol 6.2")
+        #expect(Format.modelName("gpt-6.2-astra") == "Astra 6.2")
+        #expect(Format.modelName("gpt-6-luna") == "Luna 6")
+        #expect(Format.modelName("gpt-reserve") == "Reserve")
+        #expect(Format.modelName("gemini-4-neon-high") == "Neon 4")
+        #expect(Format.modelName("gemini-4-hydrogen-xhigh") == "Hydrogen 4")
+        #expect(Format.modelName("claude-opus-5-5-high") == "Opus 5.5")
+    }
+
     @Test func missingDirsGiveEmpty() {
         let dir = URL(fileURLWithPath: "/nonexistent-\(UUID())")
         #expect(Running.claudeWindows(dir: dir).isEmpty)
