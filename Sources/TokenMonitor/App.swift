@@ -31,9 +31,10 @@ extension BalanceState {
     }
 }
 
-/// 数据只放内存。本地数据每分钟读；网络数据（agy usage、DeepSeek/JustOneAPI 余额）最多 5 分钟一次。
+/// 数据只放内存。本地数据每分钟读；网络数据（agy usage 含 Gemini & Claude、DeepSeek/JustOneAPI 余额）最多 5 分钟一次。
 @MainActor
 final class Store {
+    var claude = ProviderState()
     var codex = ProviderState()
     var gemini = ProviderState()
     var deepseek = BalanceState()
@@ -67,13 +68,24 @@ final class Store {
         networkInFlight = true
         lastNetwork = Date()
         Task.detached(priority: .utility) {
-            async let g = capture { try Gemini.fetch() }
+            async let agy = capture { try Gemini.fetchAll() }
             async let d = capture { try await DeepSeek.fetch() }
             async let j = capture { try await JustOneAPI.fetch() }
-            let (gr, dr, jr) = await (g, d, j)
+            let (ar, dr, jr) = await (agy, d, j)
             await MainActor.run {
                 let now = Date()
-                self.gemini.apply(gr, at: now)
+                switch ar {
+                case .success(let u):
+                    self.gemini.apply(.success(u.gemini), at: now)
+                    if let c = u.claude {
+                        self.claude.apply(.success(c), at: now)
+                    } else {
+                        self.claude.apply(.failure(QuotaError.message("agy usage 里没有 Claude 组")), at: now)
+                    }
+                case .failure(let e):
+                    self.gemini.apply(.failure(e), at: now)
+                    self.claude.apply(.failure(e), at: now)
+                }
                 self.deepseek.apply(dr, at: now)
                 self.justoneapi.apply(jr, at: now)
                 self.networkInFlight = false
@@ -155,12 +167,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let button = statusItem?.button else { return }
         let size = NSFont.menuBarFont(ofSize: 0).pointSize
         let s = NSMutableAttributedString()
-        for part in Format.title(codex: store.codex, gemini: store.gemini) {
+        for part in Format.title(claude: store.claude, codex: store.codex, gemini: store.gemini) {
             let weight: NSFont.Weight = part.level == .low ? .bold : .regular
             s.append(NSAttributedString(string: part.text, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)]))
         }
         button.attributedTitle = s
-        button.toolTip = "5 小时剩余：X = Codex，G = Gemini（加粗 = 剩不到 20%）"
+        button.toolTip = "5 小时剩余：C = Claude，X = Codex，G = Gemini（加粗 = 剩不到 20%）"
     }
 
     private func paragraph(_ tabs: [CGFloat]) -> NSParagraphStyle {
@@ -213,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let now = Date()
         let windowTabs: [CGFloat] = [96, 170]
-        for (name, s) in [("Codex", store.codex), ("Gemini", store.gemini)] {
+        for (name, s) in [("Claude", store.claude), ("Codex", store.codex), ("Gemini", store.gemini)] {
             menu.addItem(headerItem(name, note: Format.note(name: name, state: s, now: now)))
             if let q = s.quota {
                 for w in [q.fiveHour, q.weekly].compactMap({ $0 }) + q.extras {
@@ -291,10 +303,22 @@ enum Main {
     /// 不开界面，把菜单内容打印成文字（验收对照用）。
     static func dump() {
         let now = Date()
-        var codex = ProviderState(), gemini = ProviderState()
+        var claude = ProviderState(), codex = ProviderState(), gemini = ProviderState()
         var deepseek = BalanceState(), justoneapi = BalanceState()
         codex.apply(Result { try Codex.read(now: now) }, at: now)
-        gemini.apply(Result { try Gemini.fetch(now: now) }, at: now)
+        let agyResult = Result { try Gemini.fetchAll(now: now) }
+        switch agyResult {
+        case .success(let u):
+            gemini.apply(.success(u.gemini), at: now)
+            if let c = u.claude {
+                claude.apply(.success(c), at: now)
+            } else {
+                claude.apply(.failure(QuotaError.message("agy usage 里没有 Claude 组")), at: now)
+            }
+        case .failure(let e):
+            gemini.apply(.failure(e), at: now)
+            claude.apply(.failure(e), at: now)
+        }
         let sem = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var dr: Result<ProviderBalance, Error> = .failure(QuotaError.message("未完成"))
         nonisolated(unsafe) var jr: Result<ProviderBalance, Error> = .failure(QuotaError.message("未完成"))
@@ -307,6 +331,6 @@ enum Main {
         sem.wait()
         deepseek.apply(dr, at: now)
         justoneapi.apply(jr, at: now)
-        print(Format.dump(codex: codex, gemini: gemini, deepseek: deepseek, justoneapi: justoneapi, running: Running.all(), now: now), terminator: "")
+        print(Format.dump(claude: claude, codex: codex, gemini: gemini, deepseek: deepseek, justoneapi: justoneapi, running: Running.all(), now: now), terminator: "")
     }
 }

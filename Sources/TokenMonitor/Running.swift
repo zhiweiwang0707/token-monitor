@@ -92,6 +92,7 @@ enum Running {
             guard isSameProcessAlive(pid: pid, registeredAt: since, start: start) else { continue }
             let who: String
             switch tool.lowercased() {
+            case "claude": who = "Claude"
             case "codex": who = "Codex"
             case "gemini": who = "Gemini"
             case "deepseek": who = "DeepSeek"

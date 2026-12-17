@@ -145,6 +145,17 @@ let now = Date(timeIntervalSince1970: 1_796_630_000) // 2026-12-07 15:53 +08:00
         #expect(abs(q.weekly!.remaining - 0.8081) < 0.0001)
     }
 
+    @Test func parsesBothGeminiAndClaudeGroups() throws {
+        let all = try Gemini.parseAll(Data(sample.utf8), now: now)
+        #expect(abs(all.gemini.fiveHour!.remaining - 0.6431) < 0.0001)
+        #expect(abs(all.claude!.fiveHour!.remaining - 0.1) < 0.0001)
+
+        let onlyGemini = #"{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.9}]}]}}}"#
+        let partial = try Gemini.parseAll(Data(onlyGemini.utf8), now: now)
+        #expect(abs(partial.gemini.fiveHour!.remaining - 0.9) < 0.0001)
+        #expect(partial.claude == nil)
+    }
+
     @Test func unusedWindowHasNoResetTime() throws {
         let unused = #"{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#
         let q = try Gemini.parse(Data(unused.utf8), now: now)
@@ -242,10 +253,13 @@ let now = Date(timeIntervalSince1970: 1_796_630_000) // 2026-12-07 15:53 +08:00
     @Test func collabTaskShowsModel() throws {
         let dir = try tempDir([
             "codex-1.json": #"{"tool":"codex","pid":100,"started_at":\#(now.timeIntervalSince1970 - 120),"title":"审查","project":"demo","model":"gpt-6.2-sol"}"#,
+            "claude-2.json": #"{"tool":"claude","pid":100,"started_at":\#(now.timeIntervalSince1970 - 60),"title":"复核","project":"demo","model":"claude-opus-5-5"}"#,
         ])
         defer { try? FileManager.default.removeItem(at: dir) }
-        let items = Running.collabTasks(dir: dir, start: fakeStart)
-        #expect(Format.runningLine(items[0], now: now) == "Codex\t审查 · demo · Sol 6.2 · 2 分钟")
+        let items = Running.collabTasks(dir: dir, start: fakeStart).sorted { $0.who < $1.who }
+        #expect(items.count == 2)
+        #expect(Format.runningLine(items[0], now: now) == "Claude\t复核 · demo · Opus 5.5 · 1 分钟")
+        #expect(Format.runningLine(items[1], now: now) == "Codex\t审查 · demo · Sol 6.2 · 2 分钟")
     }
 
     /// 从对话记录末尾读最近一条回复的模型：跳过 <synthetic>，以最后一条真实回复为准。
@@ -447,24 +461,26 @@ let now = Date(timeIntervalSince1970: 1_796_630_000) // 2026-12-07 15:53 +08:00
 }
 
 @Suite struct FormatTests {
-    @Test func titleAndLevelsExcludeClaude() {
-        var x = ProviderState(), g = ProviderState()
-        x.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.15, resetsAt: nil), asOf: now)
-        let t = Format.title(codex: x, gemini: g)
-        #expect(t.map(\.text).joined() == "X 15% · G —")
-        #expect(t.map(\.level) == [.low, .normal])
+    @Test func titleAndLevels() {
+        var c = ProviderState(), x = ProviderState(), g = ProviderState()
+        c.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.15, resetsAt: nil), asOf: now)
+        x.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.399, resetsAt: nil), asOf: now)
+        let t = Format.title(claude: c, codex: x, gemini: g)
+        #expect(t.map(\.text).joined() == "C 15% · X 39% · G —")
+        #expect(t.map(\.level) == [.low, .normal, .normal])
     }
 
-    @Test func dumpExcludesClaudeAndIncludesBalances() {
-        var x = ProviderState(), g = ProviderState()
-        x.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.89, resetsAt: nil), asOf: now)
-        g.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.93, resetsAt: nil), asOf: now)
+    @Test func dumpIncludesClaudeAndBalances() {
+        var c = ProviderState(), x = ProviderState(), g = ProviderState()
+        c.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.86, resetsAt: nil), asOf: now)
+        x.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.67, resetsAt: nil), asOf: now)
+        g.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.51, resetsAt: nil), asOf: now)
         var d = BalanceState(), j = BalanceState()
         d.balance = ProviderBalance(entries: [BalanceEntry(currency: "CNY", amount: "81.08")], asOf: now)
         j.balance = ProviderBalance(entries: [BalanceEntry(currency: "CNY", amount: "71.20")], asOf: now)
-        let text = Format.dump(codex: x, gemini: g, deepseek: d, justoneapi: j, running: [], now: now)
-        #expect(text.hasPrefix("X 89% · G 93%\n"))
-        #expect(!text.contains("Claude"))
+        let text = Format.dump(claude: c, codex: x, gemini: g, deepseek: d, justoneapi: j, running: [], now: now)
+        #expect(text.hasPrefix("C 86% · X 67% · G 51%\n"))
+        #expect(text.contains("\nClaude\n"))
         #expect(text.contains("API 余额"))
         #expect(text.contains("DeepSeek  ¥81.08"))
         #expect(text.contains("JustOneAPI  ¥71.20"))

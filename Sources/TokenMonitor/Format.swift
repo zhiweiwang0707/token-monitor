@@ -53,9 +53,9 @@ enum Format {
         return "\(h / 24) 天 \(h % 24) 小时"
     }
 
-    /// 菜单栏标题：X 80% · G 69%（Claude 暂时隐藏）
-    static func title(codex: ProviderState, gemini: ProviderState) -> [(text: String, level: Level)] {
-        [("X ", codex), ("G ", gemini)].enumerated().map { i, pair in
+    /// 菜单栏标题：C 62% · X 80% · G 69%（C 来自 Antigravity Claude/GPT 配额池）
+    static func title(claude: ProviderState, codex: ProviderState, gemini: ProviderState) -> [(text: String, level: Level)] {
+        [("C ", claude), ("X ", codex), ("G ", gemini)].enumerated().map { i, pair in
             let w = pair.1.quota?.fiveHour
             return ((i == 0 ? "" : " · ") + pair.0 + percent(w), level(w))
         }
@@ -145,6 +145,7 @@ enum Format {
 
     /// 纯文字版菜单（--dump 用）。
     static func dump(
+        claude: ProviderState,
         codex: ProviderState,
         gemini: ProviderState,
         deepseek: BalanceState,
@@ -152,8 +153,8 @@ enum Format {
         running: [RunningItem],
         now: Date = Date()
     ) -> String {
-        var out = title(codex: codex, gemini: gemini).map(\.text).joined() + "\n"
-        for (name, s) in [("Codex", codex), ("Gemini", gemini)] {
+        var out = title(claude: claude, codex: codex, gemini: gemini).map(\.text).joined() + "\n"
+        for (name, s) in [("Claude", claude), ("Codex", codex), ("Gemini", gemini)] {
             out += "\n\(name)" + (note(name: name, state: s, now: now).map { "  （\($0)）" } ?? "") + "\n"
             guard let q = s.quota else { continue }
             for w in [q.fiveHour, q.weekly].compactMap({ $0 }) + q.extras {

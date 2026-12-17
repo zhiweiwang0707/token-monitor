@@ -20,7 +20,8 @@ enum NativeRunning {
         let database = store.appendingPathComponent("conversation_summaries.db")
         return readDatabase(database, sql: """
             SELECT conversation_id, workspace_uris,
-                   coalesce(unixepoch(last_user_input_time), unixepoch(last_modified_time))
+                   CASE WHEN unixepoch(last_user_input_time) > 86400 THEN unixepoch(last_user_input_time)
+                        ELSE unixepoch(last_modified_time) END
               FROM conversation_summaries
              WHERE coalesce(killed, 0) = 0
                AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1)
@@ -29,6 +30,8 @@ enum NativeRunning {
             guard let id = string(row, 0).flatMap({ UUID(uuidString: $0) }),
                   sqlite3_column_type(row, 2) != SQLITE_NULL,
                   hasPresence(id.uuidString.lowercased()) else { return nil }
+            let ts = sqlite3_column_double(row, 2)
+            guard ts > 86_400 else { return nil }
 
             let workspace = string(row, 1).flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) }
             let project = workspace?.lazy.compactMap { location -> String? in
@@ -36,7 +39,7 @@ enum NativeRunning {
                 return projectName(url.path)
             }.first
             return RunningItem(who: "Antigravity", title: project ?? "会话", project: nil,
-                               since: Date(timeIntervalSince1970: sqlite3_column_double(row, 2)),
+                               since: Date(timeIntervalSince1970: ts),
                                identity: "antigravity:" + id.uuidString.lowercased())
         }
     }

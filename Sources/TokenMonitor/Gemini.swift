@@ -1,16 +1,35 @@
 import Foundation
 
-/// Gemini：Antigravity CLI 自带的 `agy usage --json`，取「Gemini Models」组的 5h 和 weekly。
+/// Gemini & Antigravity Claude：Antigravity CLI 自带的 `agy usage --json`，
+/// 一次调用同时取「Gemini Models」组和「Claude and GPT models」组的 5h 和 weekly。
 enum Gemini {
+    struct AntigravityUsage: Equatable {
+        var gemini: ProviderQuota
+        var claude: ProviderQuota?
+    }
+
     static func parse(_ data: Data, now: Date = Date()) throws -> ProviderQuota {
+        try parseAll(data, now: now).gemini
+    }
+
+    static func parseAll(_ data: Data, now: Date = Date()) throws -> AntigravityUsage {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let groups = ((root["command"] as? [String: Any])?["data"] as? [String: Any])?["groups"] as? [[String: Any]] else {
             throw QuotaError.message("agy usage 返回格式不对")
         }
-        guard let g = groups.first(where: { ($0["name"] as? String)?.hasPrefix("Gemini") == true }),
-              let buckets = g["buckets"] as? [[String: Any]] else {
+        guard let g = groups.first(where: { ($0["name"] as? String)?.hasPrefix("Gemini") == true }) else {
             throw QuotaError.message("agy usage 里没有 Gemini 组")
         }
+        guard let geminiQuota = parseGroup(g, now: now) else {
+            throw QuotaError.message("agy usage 里没有 5 小时 / 1 周额度")
+        }
+        let claudeGroup = groups.first(where: { ($0["name"] as? String)?.localizedCaseInsensitiveContains("Claude") == true })
+        let claudeQuota = claudeGroup.flatMap { parseGroup($0, now: now) }
+        return AntigravityUsage(gemini: geminiQuota, claude: claudeQuota)
+    }
+
+    private static func parseGroup(_ group: [String: Any], now: Date) -> ProviderQuota? {
+        guard let buckets = group["buckets"] as? [[String: Any]] else { return nil }
         var q = ProviderQuota(asOf: now)
         for b in buckets {
             guard let frac = b["remaining_fraction"] as? Double else { continue }
@@ -21,8 +40,7 @@ enum Gemini {
             default: continue
             }
         }
-        if q.fiveHour == nil && q.weekly == nil { throw QuotaError.message("agy usage 里没有 5 小时 / 1 周额度") }
-        return q
+        return (q.fiveHour == nil && q.weekly == nil) ? nil : q
     }
 
     /// 菜单栏程序不继承终端的 PATH，按常见安装位置找 agy。
@@ -33,10 +51,14 @@ enum Gemini {
     }
 
     static func fetch(now: Date = Date()) throws -> ProviderQuota {
+        try fetchAll(now: now).gemini
+    }
+
+    static func fetchAll(now: Date = Date()) throws -> AntigravityUsage {
         guard let agy = agyPath() else { throw QuotaError.message("没找到 agy 命令") }
         let r = try runProcess(agy, ["usage", "--json"], timeout: 30)
         guard r.status == 0 else { throw QuotaError.message("agy usage 失败（退出码 \(r.status)）") }
-        return try parse(r.stdout, now: now)
+        return try parseAll(r.stdout, now: now)
     }
 }
 

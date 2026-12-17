@@ -45,6 +45,10 @@ import Testing
         #expect(active.first?.identity == "antigravity:" + busyID)
         #expect(active.first?.since == parseISODate("2026-12-17T01:10:00Z"))
 
+        // 零值时间（如 0001-01-01T00:00:00Z）应回退到 last_modified_time，不能算出 739966 天
+        try exec("UPDATE conversation_summaries SET last_user_input_time = '0001-01-01T00:00:00Z' WHERE conversation_id = '\(busyID)';")
+        #expect(NativeRunning.antigravity(geminiHome: home).first?.since == parseISODate("2026-12-17T01:11:00Z"))
+
         try exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = '\(busyID)';")
         #expect(NativeRunning.antigravity(geminiHome: home).isEmpty)
         try exec("UPDATE conversation_summaries SET not_fully_idle = 1, killed = 1 WHERE conversation_id = '\(busyID)';")
