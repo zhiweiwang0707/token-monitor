@@ -27,17 +27,27 @@ final class Store {
     var claude = ProviderState()
     var codex = ProviderState()
     var gemini = ProviderState()
-    var running: [RunningItem] = []
+    var running: [RunningItem]?
     var onChange: (() -> Void)?
     private var lastNetwork: Date?
     private var networkInFlight = false
+    private var runningInFlight = false
     static let networkInterval: TimeInterval = 300
 
     func refreshLocal() {
         let now = Date()
         codex.apply(Result { try Codex.read(now: now) }, at: now)
-        running = Running.all()
         onChange?()
+        guard !runningInFlight else { return }
+        runningInFlight = true
+        Task.detached(priority: .utility) {
+            let items = Running.all()
+            await MainActor.run {
+                self.running = items
+                self.runningInFlight = false
+                self.onChange?()
+            }
+        }
     }
 
     func refreshNetwork(force: Bool) {
@@ -186,12 +196,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         menu.addItem(.separator())
-        menu.addItem(infoItem("正在跑 (\(store.running.count))", bold: true))
-        if store.running.isEmpty {
-            menu.addItem(infoItem("没有正在跑的", secondary: true, indent: 1))
-        }
-        for r in store.running {
-            menu.addItem(infoItem(Format.runningLine(r, now: now), tabs: [70], indent: 1))
+        if let running = store.running {
+            menu.addItem(infoItem("正在跑 (\(running.count))", bold: true))
+            if running.isEmpty {
+                menu.addItem(infoItem("没有正在跑的", secondary: true, indent: 1))
+            }
+            for item in running {
+                menu.addItem(infoItem(Format.runningLine(item, now: now), tabs: [76], indent: 1))
+            }
+        } else {
+            menu.addItem(infoItem("正在读取运行中的会话…", secondary: true))
         }
         menu.addItem(.separator())
         let refresh = NSMenuItem(title: "立即刷新", action: #selector(refreshNow), keyEquivalent: "r")

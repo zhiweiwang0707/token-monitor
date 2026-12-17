@@ -48,9 +48,13 @@ open ~/Applications/TokenMonitor.app --args --show-menu   # 启动 10 秒后自�
 | Codex 5 小时 / 1 周 | `~/.codex/sessions/**/rollout-*.jsonl` 里最后一条 `rate_limits`（`primary` 是 5 小时，`secondary` 是 1 周） | 1 分钟，点开菜单时也读 |
 | Gemini 5 小时 / 1 周 | `agy usage --json` 里的「Gemini Models」组 | 5 分钟 |
 | 正在跑的 Claude 会话 | `~/.claude/sessions/<pid>.json` 里 `status` 为 `busy` 的 | 1 分钟，点开菜单时也读 |
+| 正在跑的 Antigravity IDE / App / CLI 会话 | 从本地会话摘要读取执行状态，核对仍被持有的会话锁；显示工作区文件夹名 | 1 分钟，点开菜单时也读 |
+| 正在跑的本机 Codex 会话 | 检查 Codex 进程持有的可写会话记录，读取回合开始和结束事件；从本地元数据取工作区和模型 | 1 分钟，点开菜单时也读 |
 | 正在跑的派出任务（可选） | `~/.collab/.active/*.json`：作者自己的多代理协作脚本登记的任务。没有这个目录就不显示 | 1 分钟，点开菜单时也读 |
 
-进程判活的方法：pid 活着，并且进程启动时间不晚于登记时间 + 2 分钟。这样残留的登记文件即使 pid 被别的程序重新占用，也不会误显示。
+Claude 和协作脚本登记的进程判活：pid 活着，并且进程启动时间不晚于登记时间 + 2 分钟。这样残留的登记文件即使 pid 被别的程序重新占用，也不会误显示。原生会话和协作脚本登记按会话 ID 去重，保留脚本提供的任务名。
+
+运行列表覆盖这台 Mac 能读到执行状态的会话。只保存在其他设备或云端的任务，以及关闭本地会话记录的 Codex 任务，无法从这些数据源发现。Antigravity 只读取状态、工作区和时间字段，显示模型取决于数据源是否提供对应字段。
 
 取数方法参考了 [CodexBar](https://github.com/steipete/CodexBar)（MIT），只借鉴了思路，没有用它的代码，也不需要安装它。
 

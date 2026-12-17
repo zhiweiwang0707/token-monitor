@@ -2,13 +2,14 @@ import Darwin
 import Foundation
 
 /// 正在跑的项目：忙着的 Claude 窗口（~/.claude/sessions/<pid>.json）
-/// + 派给 Codex / Gemini / DeepSeek 的任务（~/.collab/.active/*.json）。
+/// + Antigravity / Codex 原生会话 + 协作脚本登记的任务。
 struct RunningItem: Equatable {
     var who: String       // Claude / Codex / Gemini / DeepSeek
     var title: String
     var project: String?
     var since: Date
     var model: String? = nil   // 原始模型名，如 claude-opus-5-5、gpt-6.2-sol
+    var identity: String? = nil  // 同一会话同时出现在原生数据源和协作登记时使用
 }
 
 enum Running {
@@ -98,16 +99,60 @@ enum Running {
             }
             let title = (o["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (o["task_name"] as? String) ?? "\(who) 任务"
             let model = (o["model"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            items.append(RunningItem(who: who, title: title, project: o["project"] as? String, since: since, model: model))
+            let identity = (o["stream_file"] as? String).flatMap { collabIdentity(tool: tool.lowercased(), path: $0) }
+            items.append(RunningItem(who: who, title: title, project: o["project"] as? String,
+                                     since: since, model: model, identity: identity))
         }
         return items
     }
 
+    private static func collabIdentity(tool: String, path: String) -> String? {
+        let file = URL(fileURLWithPath: path).standardizedFileURL
+        let prefix: String
+        let namespace: String
+        switch tool {
+        case "codex": (prefix, namespace) = ("codex-ev.", "codex")
+        case "gemini": (prefix, namespace) = ("gemini-stream.", "antigravity")
+        default: return nil
+        }
+
+        let fm = FileManager.default
+        let parent = file.deletingLastPathComponent().resolvingSymlinksInPath()
+        guard file.lastPathComponent.hasPrefix(prefix),
+              [fm.temporaryDirectory.resolvingSymlinksInPath().path, "/private/tmp"].contains(parent.path),
+              (try? fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType) == .typeRegular,
+              let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 4096) else { return nil }
+
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            guard line.hasPrefix("{"), line.contains(tool == "gemini" ? #""conversation_id""# : #""thread_id""#),
+                  let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+            let raw: String?
+            if tool == "gemini", event["event"] as? String == "init" { raw = event["conversation_id"] as? String }
+            else if tool == "codex", event["type"] as? String == "thread.started" { raw = event["thread_id"] as? String }
+            else { continue }
+            if let id = raw.flatMap({ UUID(uuidString: $0) }) {
+                return namespace + ":" + id.uuidString.lowercased()
+            }
+        }
+        return nil
+    }
+
+    static func merged(_ items: [RunningItem]) -> [RunningItem] {
+        var seen = Set<String>()
+        return items.filter { item in
+            item.identity.map { seen.insert($0).inserted } ?? true
+        }.sorted { $0.since > $1.since }
+    }
+
     static func all() -> [RunningItem] {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let items = claudeWindows(dir: home.appendingPathComponent(".claude/sessions"),
-                                  projectsDir: home.appendingPathComponent(".claude/projects"))
-            + collabTasks(dir: home.appendingPathComponent(".collab/.active"))
-        return items.sorted { $0.since > $1.since }
+        let registered = collabTasks(dir: home.appendingPathComponent(".collab/.active"))
+        let claude = claudeWindows(dir: home.appendingPathComponent(".claude/sessions"),
+                                   projectsDir: home.appendingPathComponent(".claude/projects"))
+        let antigravity = NativeRunning.antigravity(geminiHome: home.appendingPathComponent(".gemini"))
+        let codex = NativeRunning.codex(home: Codex.home)
+        return merged(registered + claude + antigravity + codex)
     }
 }
