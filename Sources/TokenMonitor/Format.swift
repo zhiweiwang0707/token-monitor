@@ -53,9 +53,9 @@ enum Format {
         return "\(h / 24) 天 \(h % 24) 小时"
     }
 
-    /// 菜单栏标题：C 62% · X 80% · G 69%
-    static func title(claude: ProviderState, codex: ProviderState, gemini: ProviderState) -> [(text: String, level: Level)] {
-        [("C ", claude), ("X ", codex), ("G ", gemini)].enumerated().map { i, pair in
+    /// 菜单栏标题：X 80% · G 69%（Claude 暂时隐藏）
+    static func title(codex: ProviderState, gemini: ProviderState) -> [(text: String, level: Level)] {
+        [("X ", codex), ("G ", gemini)].enumerated().map { i, pair in
             let w = pair.1.quota?.fiveHour
             return ((i == 0 ? "" : " · ") + pair.0 + percent(w), level(w))
         }
@@ -103,14 +103,72 @@ enum Format {
         return out.isEmpty ? id : out
     }
 
+    static func balanceAmount(_ entry: BalanceEntry) -> String {
+        let prefix: String
+        switch entry.currency.uppercased() {
+        case "CNY": prefix = "¥"
+        case "USD": prefix = "$"
+        default: prefix = "\(entry.currency) "
+        }
+        let base = "\(prefix)\(entry.amount)"
+        if let detail = entry.detail, !detail.isEmpty {
+            return "\(base)（\(detail)）"
+        }
+        return base
+    }
+
+    static func balanceValue(_ b: ProviderBalance) -> String {
+        if b.entries.isEmpty {
+            return b.isAvailable ? "—" : "余额不可用"
+        }
+        let text = b.entries.map(balanceAmount).joined(separator: " · ")
+        return b.isAvailable ? text : "\(text)（不可用）"
+    }
+
+    static func balanceNote(_ state: BalanceState, now: Date = Date()) -> String? {
+        guard let e = state.error else { return nil }
+        if let b = state.balance {
+            return "\(e)（显示的是\(agoInline(b.asOf, now: now))的数据）"
+        }
+        return e
+    }
+
+    static func balanceRow(name: String, state: BalanceState, now: Date = Date()) -> (primary: String, note: String?, isPending: Bool) {
+        if let b = state.balance {
+            return ("\(name)\t\(balanceValue(b))", balanceNote(state, now: now), false)
+        }
+        if let e = state.error {
+            return ("\(name)\t", e, false)
+        }
+        return ("\(name)\t读取中…", nil, true)
+    }
+
     /// 纯文字版菜单（--dump 用）。
-    static func dump(claude: ProviderState, codex: ProviderState, gemini: ProviderState, running: [RunningItem], now: Date = Date()) -> String {
-        var out = title(claude: claude, codex: codex, gemini: gemini).map(\.text).joined() + "\n"
-        for (name, s) in [("Claude", claude), ("Codex", codex), ("Gemini", gemini)] {
+    static func dump(
+        codex: ProviderState,
+        gemini: ProviderState,
+        deepseek: BalanceState,
+        justoneapi: BalanceState,
+        running: [RunningItem],
+        now: Date = Date()
+    ) -> String {
+        var out = title(codex: codex, gemini: gemini).map(\.text).joined() + "\n"
+        for (name, s) in [("Codex", codex), ("Gemini", gemini)] {
             out += "\n\(name)" + (note(name: name, state: s, now: now).map { "  （\($0)）" } ?? "") + "\n"
             guard let q = s.quota else { continue }
             for w in [q.fiveHour, q.weekly].compactMap({ $0 }) + q.extras {
                 out += "  " + windowLine(w, now: now).replacingOccurrences(of: "\t", with: "  ") + "\n"
+            }
+        }
+        out += "\nAPI 余额\n"
+        for (name, s) in [("DeepSeek", deepseek), ("JustOneAPI", justoneapi)] {
+            let row = balanceRow(name: name, state: s, now: now)
+            let left = row.primary.replacingOccurrences(of: "\t", with: "  ")
+            if let n = row.note {
+                let sep = row.primary.hasSuffix("\t") ? "" : "  "
+                out += "  \(left)\(sep)\(n)\n"
+            } else {
+                out += "  \(left)\n"
             }
         }
         out += "\n正在跑 (\(running.count))\n"

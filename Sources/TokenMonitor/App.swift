@@ -21,12 +21,23 @@ extension ProviderState {
     }
 }
 
-/// 数据只放内存。本地数据每分钟读；网络数据（Claude 接口、agy usage）最多 5 分钟一次。
+extension BalanceState {
+    mutating func apply(_ r: Result<ProviderBalance, Error>, at now: Date) {
+        lastAttempt = now
+        switch r {
+        case .success(let b): balance = b; error = nil
+        case .failure(let e): error = describe(e)   // 保留上次的值
+        }
+    }
+}
+
+/// 数据只放内存。本地数据每分钟读；网络数据（agy usage、DeepSeek/JustOneAPI 余额）最多 5 分钟一次。
 @MainActor
 final class Store {
-    var claude = ProviderState()
     var codex = ProviderState()
     var gemini = ProviderState()
+    var deepseek = BalanceState()
+    var justoneapi = BalanceState()
     var running: [RunningItem]?
     var onChange: (() -> Void)?
     private var lastNetwork: Date?
@@ -56,13 +67,15 @@ final class Store {
         networkInFlight = true
         lastNetwork = Date()
         Task.detached(priority: .utility) {
-            async let c = capture { try await Claude.fetch() }
             async let g = capture { try Gemini.fetch() }
-            let (cr, gr) = await (c, g)
+            async let d = capture { try await DeepSeek.fetch() }
+            async let j = capture { try await JustOneAPI.fetch() }
+            let (gr, dr, jr) = await (g, d, j)
             await MainActor.run {
                 let now = Date()
-                self.claude.apply(cr, at: now)
                 self.gemini.apply(gr, at: now)
+                self.deepseek.apply(dr, at: now)
+                self.justoneapi.apply(jr, at: now)
                 self.networkInFlight = false
                 self.onChange?()
             }
@@ -142,12 +155,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let button = statusItem?.button else { return }
         let size = NSFont.menuBarFont(ofSize: 0).pointSize
         let s = NSMutableAttributedString()
-        for part in Format.title(claude: store.claude, codex: store.codex, gemini: store.gemini) {
+        for part in Format.title(codex: store.codex, gemini: store.gemini) {
             let weight: NSFont.Weight = part.level == .low ? .bold : .regular
             s.append(NSAttributedString(string: part.text, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)]))
         }
         button.attributedTitle = s
-        button.toolTip = "5 小时剩余：C = Claude，X = Codex，G = Gemini（加粗 = 剩不到 20%）"
+        button.toolTip = "5 小时剩余：X = Codex，G = Gemini（加粗 = 剩不到 20%）"
     }
 
     private func paragraph(_ tabs: [CGFloat]) -> NSParagraphStyle {
@@ -181,11 +194,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    private func balanceItem(name: String, state: BalanceState, tabs: [CGFloat], now: Date) -> NSMenuItem {
+        let row = Format.balanceRow(name: name, state: state, now: now)
+        let item = infoItem(row.primary, tabs: tabs, secondary: row.isPending, indent: 1)
+        guard let note = row.note else { return item }
+        let s = NSMutableAttributedString(attributedString: item.attributedTitle!)
+        let prefix = row.primary.hasSuffix("\t") ? "" : "  "
+        s.append(NSAttributedString(string: prefix + note, attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph(tabs),
+        ]))
+        item.attributedTitle = s
+        return item
+    }
+
     func renderMenu() {
         menu.removeAllItems()
         let now = Date()
         let windowTabs: [CGFloat] = [96, 170]
-        for (name, s) in [("Claude", store.claude), ("Codex", store.codex), ("Gemini", store.gemini)] {
+        for (name, s) in [("Codex", store.codex), ("Gemini", store.gemini)] {
             menu.addItem(headerItem(name, note: Format.note(name: name, state: s, now: now)))
             if let q = s.quota {
                 for w in [q.fiveHour, q.weekly].compactMap({ $0 }) + q.extras {
@@ -194,6 +222,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else if s.error == nil {
                 menu.addItem(infoItem("读取中…", secondary: true, indent: 1))
             }
+        }
+        menu.addItem(.separator())
+        menu.addItem(infoItem("API 余额", bold: true))
+        for (name, s) in [("DeepSeek", store.deepseek), ("JustOneAPI", store.justoneapi)] {
+            menu.addItem(balanceItem(name: name, state: s, tabs: [96], now: now))
         }
         menu.addItem(.separator())
         if let running = store.running {
@@ -258,17 +291,22 @@ enum Main {
     /// 不开界面，把菜单内容打印成文字（验收对照用）。
     static func dump() {
         let now = Date()
-        var claude = ProviderState(), codex = ProviderState(), gemini = ProviderState()
+        var codex = ProviderState(), gemini = ProviderState()
+        var deepseek = BalanceState(), justoneapi = BalanceState()
         codex.apply(Result { try Codex.read(now: now) }, at: now)
         gemini.apply(Result { try Gemini.fetch(now: now) }, at: now)
         let sem = DispatchSemaphore(value: 0)
-        nonisolated(unsafe) var cr: Result<ProviderQuota, Error> = .failure(QuotaError.message("未完成"))
+        nonisolated(unsafe) var dr: Result<ProviderBalance, Error> = .failure(QuotaError.message("未完成"))
+        nonisolated(unsafe) var jr: Result<ProviderBalance, Error> = .failure(QuotaError.message("未完成"))
         Task.detached {
-            cr = await capture { try await Claude.fetch(now: now) }
+            async let d = capture { try await DeepSeek.fetch(now: now) }
+            async let j = capture { try await JustOneAPI.fetch(now: now) }
+            (dr, jr) = await (d, j)
             sem.signal()
         }
         sem.wait()
-        claude.apply(cr, at: now)
-        print(Format.dump(claude: claude, codex: codex, gemini: gemini, running: Running.all(), now: now), terminator: "")
+        deepseek.apply(dr, at: now)
+        justoneapi.apply(jr, at: now)
+        print(Format.dump(codex: codex, gemini: gemini, deepseek: deepseek, justoneapi: justoneapi, running: Running.all(), now: now), terminator: "")
     }
 }

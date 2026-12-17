@@ -26,6 +26,27 @@ struct ProviderState {
     var lastAttempt: Date?
 }
 
+/// 单币种余额项。
+struct BalanceEntry: Equatable {
+    var currency: String
+    var amount: String
+    var detail: String? = nil
+}
+
+/// 一家的余额快照。
+struct ProviderBalance: Equatable {
+    var entries: [BalanceEntry]
+    var isAvailable: Bool = true
+    var asOf: Date
+}
+
+/// 一家的余额状态：最后一次成功的值 + 最近一次失败原因。
+struct BalanceState {
+    var balance: ProviderBalance?
+    var error: String?
+    var lastAttempt: Date?
+}
+
 enum QuotaError: Error, CustomStringConvertible {
     case message(String)
     var description: String {

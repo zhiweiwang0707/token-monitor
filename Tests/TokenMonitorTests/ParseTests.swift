@@ -299,14 +299,175 @@ let now = Date(timeIntervalSince1970: 1_796_630_000) // 2026-12-07 15:53 +08:00
     }
 }
 
+@Suite struct DeepSeekTests {
+    @Test func parsesCNYAndUSDAndGrantedBalance() throws {
+        let json = """
+        {"is_available":true,"balance_infos":[
+          {"currency":"CNY","total_balance":"81.08","granted_balance":"0.00","topped_up_balance":"81.08"},
+          {"currency":"USD","total_balance":"12.50","granted_balance":"2.50","topped_up_balance":"10.00"}
+        ]}
+        """
+        let b = try DeepSeek.parse(Data(json.utf8), now: now)
+        #expect(b.isAvailable == true)
+        #expect(b.entries.count == 2)
+        #expect(b.entries[0] == BalanceEntry(currency: "CNY", amount: "81.08", detail: nil))
+        #expect(b.entries[1] == BalanceEntry(currency: "USD", amount: "12.50", detail: "含赠金 $2.50"))
+        #expect(Format.balanceValue(b) == "¥81.08 · $12.50（含赠金 $2.50）")
+    }
+
+    @Test func parsesUnavailableBalance() throws {
+        let empty = #"{"is_available":false,"balance_infos":[]}"#
+        let b1 = try DeepSeek.parse(Data(empty.utf8), now: now)
+        #expect(b1.isAvailable == false)
+        #expect(Format.balanceValue(b1) == "余额不可用")
+
+        let zero = #"{"is_available":false,"balance_infos":[{"currency":"CNY","total_balance":"0.00","granted_balance":"0.00","topped_up_balance":"0.00"}]}"#
+        let b2 = try DeepSeek.parse(Data(zero.utf8), now: now)
+        #expect(Format.balanceValue(b2) == "¥0.00（不可用）")
+    }
+
+    @Test func badJSONThrows() {
+        #expect(throws: QuotaError.self) { try DeepSeek.parse(Data("not json".utf8), now: now) }
+        #expect(throws: QuotaError.self) { try DeepSeek.parse(Data(#"{"is_available":true,"balance_infos":[]}"#.utf8), now: now) }
+    }
+
+    @Test func missingOrEmptyKeyFileThrows() throws {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("ds-missing-\(UUID())")
+        #expect(throws: QuotaError.self) { try DeepSeek.readAPIKey(from: missing) }
+
+        let empty = FileManager.default.temporaryDirectory.appendingPathComponent("ds-empty-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: empty) }
+        try "   \n ".write(to: empty, atomically: true, encoding: .utf8)
+        #expect(throws: QuotaError.self) { try DeepSeek.readAPIKey(from: empty) }
+    }
+
+    @Test func httpErrorsAndNoSecretLeak() async {
+        let secret = "sk-fake-secret-value-12345"
+        for (code, expected) in [(401, "API Key 无效"), (429, "接口限流"), (500, "HTTP 500")] {
+            do {
+                _ = try await DeepSeek.fetch(
+                    now: now,
+                    apiKey: { secret },
+                    transport: { req in
+                        #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer \(secret)")
+                        let resp = HTTPURLResponse(url: DeepSeek.endpoint, statusCode: code, httpVersion: nil, headerFields: nil)!
+                        return (Data(), resp)
+                    }
+                )
+                Issue.record("HTTP \(code) 应该抛错")
+            } catch {
+                let msg = describe(error)
+                #expect(msg.contains(expected))
+                #expect(!msg.contains(secret))
+            }
+        }
+    }
+
+    @Test func sessionNeverCachesToDisk() {
+        let c = DeepSeek.session.configuration
+        #expect((c.urlCache?.diskCapacity ?? 0) == 0)
+    }
+}
+
+@Suite struct JustOneAPITests {
+    @Test func tokenPrefersConfigFileAndFallsBackToEnvLocal() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("joa-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tokenFile = dir.appendingPathComponent("token")
+        let envFile = dir.appendingPathComponent(".env.local")
+        try "OTHER=1\nexport JUSTONEAPI_TOKEN=\"env-tok-123\" # comment\n".write(to: envFile, atomically: true, encoding: .utf8)
+
+        // token 文件不存在时回退 .env.local
+        #expect(try JustOneAPI.readToken(tokenURL: tokenFile, envURL: envFile) == "env-tok-123")
+
+        // token 文件存在时优先读 token 文件
+        try "primary-tok-999\n".write(to: tokenFile, atomically: true, encoding: .utf8)
+        #expect(try JustOneAPI.readToken(tokenURL: tokenFile, envURL: envFile) == "primary-tok-999")
+
+        // 两个文件都不存在时报错
+        let missing = dir.appendingPathComponent("nope")
+        #expect(throws: QuotaError.self) { try JustOneAPI.readToken(tokenURL: missing, envURL: missing) }
+    }
+
+    @Test func parsesSSEAndStructuredContent() throws {
+        let sse = """
+        event: message
+        data: {"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"success":true,"code":0,"data":{"availableBalance":71.2,"balance":71.2,"reservedAmount":0,"currency":"CNY"}}}}
+        """
+        let b = try JustOneAPI.parse(Data(sse.utf8), now: now)
+        #expect(b.entries == [BalanceEntry(currency: "CNY", amount: "71.20", detail: nil)])
+        #expect(Format.balanceValue(b) == "¥71.20")
+    }
+
+    @Test func parsesFallbackContentTextAndReservedAmount() throws {
+        let inner = #"{"success":true,"code":0,"data":{"availableBalance":50.5,"reservedAmount":3.25,"currency":"USD"}}"#
+        let escaped = inner.replacingOccurrences(of: "\"", with: "\\\"")
+        let json = #"{"jsonrpc":"2.0","id":1,"result":{"isError":false,"content":[{"type":"text","text":"\#(escaped)"}]}}"#
+        let b = try JustOneAPI.parse(Data(json.utf8), now: now)
+        #expect(b.entries == [BalanceEntry(currency: "USD", amount: "50.50", detail: "冻结 $3.25")])
+        #expect(Format.balanceValue(b) == "$50.50（冻结 $3.25）")
+    }
+
+    @Test func parsesErrorsAndBadPayload() {
+        #expect(throws: QuotaError.self) { try JustOneAPI.parse(Data("not sse or json".utf8), now: now) }
+        let rpcErr = #"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"bad"}}"#
+        #expect(throws: QuotaError.self) { try JustOneAPI.parse(Data(rpcErr.utf8), now: now) }
+        let bizErr = #"{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"success":false,"code":100,"message":"TOKEN INVALID"}}}"#
+        #expect(throws: QuotaError.self) { try JustOneAPI.parse(Data(bizErr.utf8), now: now) }
+    }
+
+    @Test func httpErrorsAndNoSecretLeak() async {
+        let secret = "joa-fake-secret-token-67890"
+        for (code, expected) in [(401, "Token 无效"), (403, "HTTP 403"), (429, "接口限流"), (502, "HTTP 502")] {
+            do {
+                _ = try await JustOneAPI.fetch(
+                    now: now,
+                    token: { secret },
+                    transport: { req in
+                        #expect(req.httpMethod == "POST")
+                        #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer \(secret)")
+                        let resp = HTTPURLResponse(url: JustOneAPI.endpoint, statusCode: code, httpVersion: nil, headerFields: nil)!
+                        return (Data(), resp)
+                    }
+                )
+                Issue.record("HTTP \(code) 应该抛错")
+            } catch {
+                let msg = describe(error)
+                #expect(msg.contains(expected))
+                #expect(!msg.contains(secret))
+            }
+        }
+    }
+
+    @Test func sessionNeverCachesToDisk() {
+        let c = JustOneAPI.session.configuration
+        #expect((c.urlCache?.diskCapacity ?? 0) == 0)
+    }
+}
+
 @Suite struct FormatTests {
-    @Test func titleAndLevels() {
-        var c = ProviderState(), x = ProviderState(), g = ProviderState()
-        c.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.15, resetsAt: nil), asOf: now)
-        x.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.399, resetsAt: nil), asOf: now)
-        let t = Format.title(claude: c, codex: x, gemini: g)
-        #expect(t.map(\.text).joined() == "C 15% · X 39% · G —")
-        #expect(t.map(\.level) == [.low, .normal, .normal])
+    @Test func titleAndLevelsExcludeClaude() {
+        var x = ProviderState(), g = ProviderState()
+        x.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.15, resetsAt: nil), asOf: now)
+        let t = Format.title(codex: x, gemini: g)
+        #expect(t.map(\.text).joined() == "X 15% · G —")
+        #expect(t.map(\.level) == [.low, .normal])
+    }
+
+    @Test func dumpExcludesClaudeAndIncludesBalances() {
+        var x = ProviderState(), g = ProviderState()
+        x.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.89, resetsAt: nil), asOf: now)
+        g.quota = ProviderQuota(fiveHour: QuotaWindow(label: "5 小时", remaining: 0.93, resetsAt: nil), asOf: now)
+        var d = BalanceState(), j = BalanceState()
+        d.balance = ProviderBalance(entries: [BalanceEntry(currency: "CNY", amount: "81.08")], asOf: now)
+        j.balance = ProviderBalance(entries: [BalanceEntry(currency: "CNY", amount: "71.20")], asOf: now)
+        let text = Format.dump(codex: x, gemini: g, deepseek: d, justoneapi: j, running: [], now: now)
+        #expect(text.hasPrefix("X 89% · G 93%\n"))
+        #expect(!text.contains("Claude"))
+        #expect(text.contains("API 余额"))
+        #expect(text.contains("DeepSeek  ¥81.08"))
+        #expect(text.contains("JustOneAPI  ¥71.20"))
     }
 
     @Test func errorKeepsOldValueWithAge() {
@@ -317,6 +478,11 @@ let now = Date(timeIntervalSince1970: 1_796_630_000) // 2026-12-07 15:53 +08:00
         s.error = nil
         #expect(Format.note(name: "Claude", state: s, now: now) == nil)
         #expect(Format.note(name: "Codex", state: s, now: now) == "数据来自 10 分钟前的 Codex 运行")
+
+        var b = BalanceState()
+        b.balance = ProviderBalance(entries: [BalanceEntry(currency: "CNY", amount: "81.08")], asOf: now.addingTimeInterval(-600))
+        b.error = "接口限流，稍后自动重试"
+        #expect(Format.balanceNote(b, now: now) == "接口限流，稍后自动重试（显示的是 10 分钟前的数据）")
     }
 
     @Test func longTitlesAreCut() {
